@@ -1,0 +1,5 @@
+# .env
+.env
+
+# docker-compose has credentials
+docker-compose.yml

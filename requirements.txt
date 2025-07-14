@@ -1,0 +1,8 @@
+streamlit
+langchain
+pydantic
+langchain_community
+langchain_groq
+langgraph
+duckduckgo-search
+pandas
