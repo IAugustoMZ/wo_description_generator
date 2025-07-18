@@ -228,12 +228,15 @@ def spare_parts_agent(state: State) -> str:
         equipment_class=state['equipment_class'],
         description_matching=state['pass2_comments'],
         ddg_info=ddg_info,
-        model_type='extract_parts',
+        model_type='generate_work_order',
         temperature=0.0
     )
 
     # eliminate anything between <think> and </think>
-    parts = parts.split('</think>')[1].strip()
+    if '</think>' in parts:
+        parts = parts.split('</think>', 1)[1].strip()
+    else:
+        parts = parts.strip()
 
     return { "parts": parts.split(', ') if parts else [] }
 
