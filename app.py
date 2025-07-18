@@ -46,13 +46,18 @@ n_to_generate = st.sidebar.number_input(
 
 if st.sidebar.button("Generate Work Orders"):
     # Initialize the state with default values
+    fm_parts = fm.split(" - ")
+    if len(fm_parts) > 2:
+        failure_mode = " - ".join(fm_parts[1:])
+    else:
+        failure_mode = fm_parts[1]
     state: State = {
         "wo_desc": "",
         "parts": [],
         "possible_symptoms": [],
         "possible_causes": [],
-        "failure_mode": fm.split(" - ")[1],
-        "failure_mode_code": fm.split(" - ")[0],
+        "failure_mode": failure_mode,
+        "failure_mode_code": fm_parts[0],
         "equipment_class": eq_class,
         "equipment_category": eq_categories,
         "pass1": False,
