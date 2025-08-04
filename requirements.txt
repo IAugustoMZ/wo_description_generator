@@ -6,3 +6,10 @@ langchain_groq
 langgraph
 duckduckgo-search
 pandas
+pandas
+scikit-learn
+nltk
+matplotlib
+seaborn
+wordcloud
+jupyter
