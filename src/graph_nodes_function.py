@@ -150,7 +150,9 @@ def wo_description_agent(state: State) -> str:
     - Typical causes
     - Observable symptoms
     - Maintainable items or spare parts that may be involved
-    - Use the expert failure mode description, if provided, to guide the description 
+    - Use the expert failure mode description, if provided, to guide the description
+    - Note that sometimes the WO description may not match the failure mode perfectly, but it should be relevant and actionable. Sometimes, the WO description may be more general or focused on a specific symptom or cause.
+    - Sometimes the WO description may even not mention the failure mode at all, but it should still be relevant to the failure mode and provide enough information for the technician to understand the problem.
 
     Style guide:
     - use plain, realistic language - offshore operator tone (they are not engineers)
