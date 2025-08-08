@@ -1,8 +1,14 @@
+import re
+import json
 import random
 import logging
 from src.tools import *
+from pathlib import Path
 from typing import TypedDict
 from src.llm_tools import call_model
+from sklearn.metrics.pairwise import cosine_similarity
+from sklearn.feature_extraction.text import TfidfVectorizer
+
 
 # Configure logging with timestamp
 logging.basicConfig(
@@ -121,63 +127,147 @@ def wo_description_agent(state: State) -> str:
         "equipment_category": state['equipment_category']
     })
 
-    # prepare the prompt for the model
-    template = """
-    You are acting as a operation assistant for an offshore oil and gas company.
+    # Load examples from examples.storage.json and transform into a dict
+    examples_path = Path(__file__).parent / "examples.storage.json"
+    with open(examples_path, 'r') as f:
+        examples_data = json.load(f)
 
-    Your task is to generate a realistic, operator-style technical description for the failure mode {failure_mode} in the equipment class {equipment_class}.
-    Your audience is a field technician or operator who must understand the problem in their daily routine and intepret it for action.
+    # get a list of examples based on state 'failure_mode_code
+    code = state['failure_mode_code']
+    examples = examples_data.get(code, [])
 
-    Use both structured and web-based sources below:
+    # randomly select up to 5 examples for the prompt
+    if examples:
+        selected_examples = random.sample(examples, min(5, len(examples)))
+    else:
+        selected_examples = []
 
-    ==== STRUCTURED FAILURE MODE INFO ====
-    {failure_mode_info}
+    def mask_tags(text):
+        # Patterns: XXX-XXX-XXXX, XXXXXXXXXX, XXX-XXXX, XXXXXX (letters or numbers)
+        patterns = [
+            r'\b[\w]{3}-[\w]{3}-[\w]{4}\b',    # XXX-XXX-XXXX
+            r'\b[\w]{10}\b',                   # XXXXXXXXXX
+            r'\b[\w]{3}-[\w]{4}\b',            # XXX-XXXX
+            r'\b[\w]{6}\b',                    # XXXXXX
+            r'\b[\w]{3}-[\w]{2}-[\w]{5}\b',    # XXX-XX-XXXXX
+            r'\b[\w]{10}\b',                   # XXXXXXXXXX
+        ]
+        combined = '|'.join(patterns)
+        return re.sub(combined, '<TAG>', text)
 
-    ==== FMEA STYLE WEB KNOWLEDGE SEARCH RESULTS (ISO 14224 + Engineering) ====
-    {ddg_info}
+    # Mask tags in all selected examples
+    for i, ex in enumerate(selected_examples):
+        if isinstance(ex, str):
+            selected_examples[i] = mask_tags(ex)
+        elif isinstance(ex, dict) and 'description' in ex:
+            ex['description'] = mask_tags(ex['description'])
 
-    === EXPERT FAILURE MODE X DESCRIPTION MATCHING ===
-    {description_matching}
+    # Create a JSON string of selected examples in the format {'example1': example, ...}
+    examples_json = json.dumps({f"example{i+1}": ex for i, ex in enumerate(selected_examples)}, ensure_ascii=False, indent=2)
+    examples = examples_json
 
-    === POSSIBLE SYMPTOMS ===
-    {possible_symptoms}
+    similarity_threshold = 0.5
+    sim = [0.0]
+    answer = ['ND']
+    max_iters = 5
 
-    === POSSIBLE CAUSES ===
-    {possible_causes}
+    while max(sim) < similarity_threshold and max_iters > 0:
+        # prepare the prompt for the model
+        template = """
+        You are acting as a operation assistant for an offshore oil and gas company.
 
-    Generate a description that includes:
-    - What the failure is
-    - Typical causes
-    - Observable symptoms
-    - Maintainable items or spare parts that may be involved
-    - Use the expert failure mode description, if provided, to guide the description
-    - Note that sometimes the WO description may not match the failure mode perfectly, but it should be relevant and actionable. Sometimes, the WO description may be more general or focused on a specific symptom or cause.
-    - Sometimes the WO description may even not mention the failure mode at all, but it should still be relevant to the failure mode and provide enough information for the technician to understand the problem.
+        Your task is to generate a realistic, operator-style technical description for the failure mode {failure_mode} in the equipment class {equipment_class}.
+        Your audience is a field technician or operator who must understand the problem in their daily routine and intepret it for action.
 
-    Style guide:
-    - use plain, realistic language - offshore operator tone (they are not engineers)
-    - focus on practical, observable aspects
-    - end with a 1 summary to help the planners to classify the work order (think that the oeprator does not have too much time to write a long description)
-    - the description should be written as if it is a real work order description, as if the operator is describing the issue of a specific piece of equipment. For this, mock a tag and create a story around it, focus on a single maintainable item or spare part that is involved in the failure mode.
-    - Focus also on a single symptom that is observable by the operator, from the possible symptoms. 
-    - Focus on a single cause that is the most likely to be the root cause of the failure mode, but it should correlate with the possible symptoms and the maintainable item or spare part involved.
+        Use both structured and web-based sources below:
 
-    Your answer should be only the summary, no explanations or additional text.
-    """
+        ==== STRUCTURED FAILURE MODE INFO ====
+        {failure_mode_info}
 
-    # call the model to generate the work order description
-    wo_desc = call_model(
-        template=template,
-        failure_mode=state['failure_mode'],
-        equipment_class=state['equipment_class'],
-        possible_symptoms=', '.join(state['possible_symptoms']),
-        possible_causes=', '.join(state['possible_causes']),
-        failure_mode_info=failure_mode_info,
-        description_matching=state['pass1_comments'],
-        ddg_info=ddg_info,
-        model_type='generate_work_order',
-        temperature=1
-    )
+        ==== FMEA STYLE WEB KNOWLEDGE SEARCH RESULTS (ISO 14224 + Engineering) ====
+        {ddg_info}
+
+        === EXPERT FAILURE MODE X DESCRIPTION MATCHING ===
+        {description_matching}
+
+        === POSSIBLE SYMPTOMS ===
+        {possible_symptoms}
+
+        === POSSIBLE CAUSES ===
+        {possible_causes}
+
+        Generate a description that includes:
+        - What the failure is
+        - Typical causes
+        - Observable symptoms
+        - Maintainable items or spare parts that may be involved
+        - Use the expert failure mode description, if provided, to guide the description
+        - Note that sometimes the WO description may not match the failure mode perfectly, but it should be relevant and actionable. Sometimes, the WO description may be more general or focused on a specific symptom or cause.
+        - Sometimes the WO description may even not mention the failure mode at all, but it should still be relevant to the failure mode and provide enough information for the technician to understand the problem.
+
+        Style guide: 
+
+        {examples}
+
+        Use the examples to guide your creation, remembering that you are creating WO for {failure_mode} of {equipment_class}.
+
+        ATTENTION: in last iterations, your answer history ({answer_history}) had similarity of {sim} with the examples, which is below the threshold of {similarity_threshold}.
+        Please try to generate a more realistic, operator-style description that is similar to the examples.
+
+        Your answer should be only the summary, no explanations or additional text. It should be a concise, short, single sentence (as similar as possible to examples) - max of 30 words
+        """
+
+        # call the model to generate the work order description
+        try:
+            wo_desc = call_model(
+                template=template,
+                failure_mode=state['failure_mode'],
+                equipment_class=state['equipment_class'],
+                possible_symptoms=', '.join(state['possible_symptoms']),
+                possible_causes=', '.join(state['possible_causes']),
+                failure_mode_info=failure_mode_info,
+                description_matching=state['pass1_comments'],
+                ddg_info=ddg_info,
+                model_type='generate_work_order',
+                temperature=1,
+                examples=examples,
+                sim=','.join(map(str, sim)),
+                similarity_threshold=similarity_threshold,
+                answer_history=','.join(map(str, answer)),
+            )
+        except:
+            wo_desc = "ND"
+
+        # Extract example descriptions (handle both str and dict)
+        example_texts = []
+        for ex in selected_examples:
+            if isinstance(ex, str):
+                example_texts.append(ex)
+            elif isinstance(ex, dict) and 'description' in ex:
+                example_texts.append(ex['description'])
+
+        # Add the generated wo_desc to the list for vectorization
+        texts = example_texts + [wo_desc]
+
+        # Compute TF-IDF vectors
+        vectorizer = TfidfVectorizer()
+        tfidf_matrix = vectorizer.fit_transform(texts)
+
+        # Compute cosine similarities between wo_desc and each example
+        wo_desc_vec = tfidf_matrix[-1]
+        example_vecs = tfidf_matrix[:-1]
+        cos_sims = cosine_similarity(wo_desc_vec, example_vecs)[0]
+
+        # Calculate average cosine similarity
+        avg_cos_sim = float(cos_sims.max()) if len(cos_sims) > 0 else 0.0
+
+        logger.info('Average cosine similarity between wo_desc and examples: %.3f', avg_cos_sim)
+        logger.info('Generated work order description: %s', wo_desc)
+        sim.append(avg_cos_sim)
+        answer.append(wo_desc)
+        logger.info('Current answer history: %s', ', '.join(answer))
+        logger.info('Current similarity values: %s', ', '.join(map(str, sim)))
+        max_iters -= 1
 
     return { "wo_desc": wo_desc }
 
