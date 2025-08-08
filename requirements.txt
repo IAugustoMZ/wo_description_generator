@@ -13,3 +13,6 @@ matplotlib
 seaborn
 wordcloud
 jupyter
+networkx
+fuzzywuzzy
+python-Levenshtein
