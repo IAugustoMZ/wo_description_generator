@@ -5,14 +5,184 @@ import seaborn as sns
 import networkx as nx
 from scipy.stats import entropy
 import matplotlib.pyplot as plt
-from itertools import combinations
-from collections import defaultdict, Counter
+from sklearn.manifold import TSNE
+from sklearn.cluster import KMeans
+from collections import defaultdict
+from sklearn.decomposition import PCA
 from typing import List, Dict, Tuple, Optional, Any
 from sklearn.metrics.pairwise import cosine_similarity
 from sklearn.feature_selection import mutual_info_classif
 from sklearn.feature_extraction.text import TfidfVectorizer, CountVectorizer
+from sklearn.metrics import silhouette_score
 
+
+# --- Refactored TextFailureModeAnalyzer for SOLID, DRY, and Pythonic code ---
 class TextFailureModeAnalyzer:
+    """
+    Analyzer for text-based failure mode analysis, supporting clustering, feature extraction, and visualization.
+    """
+
+    def __init__(
+        self,
+        df: pd.DataFrame,
+        text_columns: Tuple[str, ...] = ("description", "part_names"),
+        label_col: str = "failure_mode"
+    ):
+        """
+        Initialize the analyzer with a DataFrame and configuration.
+        """
+        self.df = df.copy()
+        self.text_columns = text_columns
+        self.label_col = label_col
+
+    # --- Generalized Text Preparation ---
+    def prepare_text(
+        self,
+        concat_parts: bool = True,
+        remove_outliers: bool = False,
+        outlier_percentile: float = 97.5
+    ) -> pd.Series:
+        """
+        Prepare text for analysis by concatenating columns and removing outliers if needed.
+        """
+        df = self.df.copy()
+        if remove_outliers:
+            combo = df[list(self.text_columns)].apply(
+                lambda r: " ".join([" ".join(x) if isinstance(x, list) else str(x) for x in r]), axis=1)
+            L = combo.str.len()
+            low, hi = np.percentile(L, [100 - outlier_percentile, outlier_percentile])
+            df = df[(L >= low) & (L <= hi)]
+        if concat_parts:
+            return df[list(self.text_columns)].fillna('').apply(
+                lambda r: ' '.join([str(x) for x in r]), axis=1)
+        col = self.text_columns[0]
+        return df[col].fillna('').astype(str)
+
+    # --- Generalized Vectorization ---
+    def vectorize_text(
+        self,
+        text: pd.Series,
+        vectorizer: Optional[Any] = None,
+        **vectorizer_kwargs
+    ) -> Tuple[Any, Any]:
+        """
+        Vectorize text using the provided vectorizer or TF-IDF by default.
+        Returns (X, fitted_vectorizer).
+        """
+        if vectorizer is None:
+            vectorizer = TfidfVectorizer(**vectorizer_kwargs)
+        X = vectorizer.fit_transform(text)
+        return X, vectorizer
+
+    # --- Generalized Clustering ---
+    def cluster_texts(
+        self,
+        concat_parts: bool = True,
+        max_features: int = 1000,
+        random_state: int = 42,
+        plot: bool = True,
+        visualization: str = "pca",
+        return_model: bool = False,
+        criterion: str = "bic"
+    ):
+        """
+        Cluster work orders using TF-IDF vectorization and KMeans.
+        Automatically selects number of clusters using the specified criterion.
+        """
+        text = self.prepare_text(concat_parts=concat_parts)
+        X, vectorizer = self.vectorize_text(text, max_features=max_features, stop_words='english')
+        n_clusters = self.select_kmeans_n_clusters(X, criterion=criterion, random_state=random_state, verbose=True)
+        kmeans = KMeans(n_clusters=n_clusters, random_state=random_state)
+        clusters = kmeans.fit_predict(X)
+        result_df = self.df.copy()
+        result_df['cluster'] = clusters
+        if plot:
+            self._plot_clusters(X, clusters, result_df, concat_parts, criterion, visualization, random_state)
+        if return_model:
+            return result_df, kmeans, vectorizer
+        return result_df
+
+    def select_kmeans_n_clusters(
+        self,
+        X,
+        max_k: int = 12,
+        min_k: int = 2,
+        criterion: str = "bic",
+        random_state: int = 42,
+        verbose: bool = False
+    ) -> int:
+        """
+        Select optimal number of clusters for KMeans using AIC, BIC, or silhouette.
+        """
+        n, d = X.shape
+        scores = []
+        ks = range(min_k, max_k + 1)
+        for k in ks:
+            kmeans = KMeans(n_clusters=k, random_state=random_state)
+            labels = kmeans.fit_predict(X)
+            inertia = kmeans.inertia_
+            if criterion in ("bic", "aic"):
+                ll = -0.5 * inertia
+                n_params = k * d
+                score = -2 * ll + (n_params * np.log(n) if criterion == "bic" else 2 * n_params)
+                scores.append(score)
+                if verbose:
+                    print(f"k={k}, {criterion.upper()}={score:.2f}")
+            elif criterion == "silhouette":
+                if k == 1:
+                    scores.append(-1)
+                    if verbose:
+                        print(f"k={k}, Silhouette=undefined")
+                else:
+                    sil = silhouette_score(X, labels, metric='cosine')
+                    scores.append(sil)
+                    if verbose:
+                        print(f"k={k}, Silhouette={sil:.4f}")
+            else:
+                raise ValueError("criterion must be 'aic', 'bic', or 'silhouette'")
+        best_k = ks[np.argmin(scores)] if criterion in ("bic", "aic") else ks[np.argmax(scores)]
+        if verbose:
+            print(f"Best k by {criterion.upper()}: {best_k}")
+        return best_k
+
+    # --- Generalized Cluster Plotting ---
+    def _plot_clusters(
+        self,
+        X,
+        clusters,
+        result_df,
+        concat_parts: bool,
+        criterion: str,
+        visualization: str,
+        random_state: int
+    ):
+        """
+        Plot clusters using PCA or t-SNE.
+        """
+        if visualization == "pca":
+            reducer = PCA(n_components=2, random_state=random_state)
+            coords = reducer.fit_transform(X.toarray())
+            xlabel, ylabel = 'PCA Component 1', 'PCA Component 2'
+            title = 'KMeans Clusters of Work Orders (TF-IDF + PCA)\n'
+        elif visualization == "tsne":
+            reducer = TSNE(n_components=2, random_state=random_state, init='pca', learning_rate='auto')
+            coords = reducer.fit_transform(X.toarray())
+            xlabel, ylabel = 't-SNE Dim 1', 't-SNE Dim 2'
+            title = 'KMeans Clusters of Work Orders (TF-IDF + t-SNE)\n'
+        else:
+            raise ValueError("visualization must be 'pca' or 'tsne'")
+        concat_info = "Concatenated Parts" if concat_parts else "Description Only"
+        title += f"{concat_info} • Cluster Selection: {criterion.upper()}"
+        result_df['dim1'] = coords[:, 0]
+        result_df['dim2'] = coords[:, 1]
+        plt.figure(figsize=(10, 7))
+        scatter = plt.scatter(coords[:, 0], coords[:, 1], c=clusters, cmap='tab10', alpha=0.6)
+        plt.title(title)
+        plt.xlabel(xlabel)
+        plt.ylabel(ylabel)
+        plt.colorbar(scatter, label='Cluster')
+        plt.show()
+    
     def __init__(
         self,
         df: pd.DataFrame,
@@ -31,29 +201,33 @@ class TextFailureModeAnalyzer:
         self.text_columns = text_columns
         self.label_col = label_col
 
-    def _get_vectorized_text_and_terms(
+    def get_vectorized_text_and_terms(
         self,
         concat_parts: bool = False,
         ngram_range: Tuple[int, int] = (2, 3),
         min_df: int = 5,
         binary: bool = True,
+        vectorizer: Optional[Any] = None,
+        **vectorizer_kwargs
     ):
         """
-        Helper to vectorize text and return (X, terms, term_index).
+        Vectorize text and return (X, terms, term_index) using CountVectorizer or custom vectorizer.
         """
-        text = self._prepare_text_column(concat_parts=concat_parts)
-        vec = CountVectorizer(
-            ngram_range=ngram_range,
-            min_df=min_df,
-            binary=binary,
-            stop_words="english",
-        )
-        X = vec.fit_transform(text)
-        terms = np.array(vec.get_feature_names_out())
+        text = self.prepare_text(concat_parts=concat_parts)
+        if vectorizer is None:
+            vectorizer = CountVectorizer(
+                ngram_range=ngram_range,
+                min_df=min_df,
+                binary=binary,
+                stop_words="english",
+                **vectorizer_kwargs
+            )
+        X = vectorizer.fit_transform(text)
+        terms = np.array(vectorizer.get_feature_names_out())
         term_index = {t: i for i, t in enumerate(terms)}
-        return X, terms, term_index
+        return X, terms, term_index, vectorizer
 
-    def _build_cooccurrence_graph(
+    def build_cooccurrence_graph(
         self,
         concat_parts: bool = False,
         ngram_range: Tuple[int, int] = (2, 3),
@@ -63,22 +237,16 @@ class TextFailureModeAnalyzer:
         return_terms: bool = False,
     ):
         """
-        Helper to build a term–term co-occurrence graph from vectorized text.
-
-        Returns:
-            G: networkx.Graph with edge weight = #tickets sharing the two terms
-            terms: np.ndarray of term strings (if return_terms=True)
-            term_index: dict mapping term to index (if return_terms=True)
-            X: sparse matrix (if return_terms=True)
+        Build a term–term co-occurrence graph from vectorized text.
+        Returns G, and optionally terms, term_index, X.
         """
-        X, terms, term_index = self._get_vectorized_text_and_terms(
+        X, terms, term_index, _ = self.get_vectorized_text_and_terms(
             concat_parts=concat_parts, ngram_range=ngram_range, min_df=min_df, binary=binary
         )
         co_mat = (X.T @ X).astype(np.int32)
         co_mat.setdiag(0)
         rows, cols = co_mat.nonzero()
         weights = co_mat.data
-
         G = nx.Graph()
         for i, j, w in zip(rows, cols, weights):
             if w >= min_edge and i < j:
@@ -103,11 +271,9 @@ class TextFailureModeAnalyzer:
         - stats_df . DataFrame with degree & betweenness for the top-k central terms
         - comms .... dict {community_id: [terms]} using greedy modularity
         """
-        G, terms, _, _ = self._build_cooccurrence_graph(
+        G, terms, _, _ = self.build_cooccurrence_graph(
             concat_parts=concat_parts, ngram_range=ngram_range, min_df=min_df, min_edge=min_edge, binary=True, return_terms=True
         )
-
-        # --- 4. Centrality scores ---------------------------------------------
         deg = dict(G.degree(weight="weight"))
         btw = nx.betweenness_centrality(G, weight="weight", normalized=True)
         stats_df = (
@@ -120,12 +286,8 @@ class TextFailureModeAnalyzer:
             .head(top_k_central)
             .reset_index(drop=True)
         )
-
-        # --- 5. Community detection -------------------------------------------
         comm_gen = nx.algorithms.community.greedy_modularity_communities(G, weight="weight")
         communities = {i: sorted(list(c)) for i, c in enumerate(comm_gen)}
-
-        # --- 6. Optional quick plot -------------------------------------------
         if plot:
             os.makedirs("img", exist_ok=True)
             pos = nx.spring_layout(G, k=0.25, seed=42)
@@ -142,7 +304,6 @@ class TextFailureModeAnalyzer:
             plt.tight_layout()
             plt.savefig(fig_name, dpi=300)
             plt.close()
-
         return G, stats_df, communities
 
     def community_sanity_checks(
@@ -232,48 +393,46 @@ class TextFailureModeAnalyzer:
 
         return mi_df, purity_df, overlap
 
-    def plot_dual_text_length_distribution(self, analysis_type='word', bins=50):
+    def plot_text_length_distribution(self, column: str, analysis_type: str = 'word', bins: int = 50):
         """
-        Plot a 1x2 grid of text length distributions for 'description' and 'part_names'.
+        Plot the text length distribution for a specified column.
 
         Parameters:
-        - df: pandas DataFrame
+        - column: str, name of the column to analyze
         - analysis_type: 'sentence', 'word', or 'char'
         - bins: int or sequence, number of bins for histogram
         """
-        fig, axes = plt.subplots(1, 2, figsize=(14, 5))
-        columns = ['description', 'part_names']
-        titles = ['Description', 'Spare Parts']
+        if column not in self.df.columns:
+            raise ValueError(f"Column '{column}' not found in DataFrame.")
 
-        for i, (col, title_prefix) in enumerate(zip(columns, titles)):
-            if analysis_type == 'sentence':
-                counts = self.df[col].str.count(r'[.!?]') + 1
-                xlabel = 'Number of Sentences'
-                title = f'{title_prefix}: Sentence Count Distribution'
-                plot_bins = range(1, counts.max() + 2)
-            elif analysis_type == 'word':
-                counts = self.df[col].str.split().str.len()
-                xlabel = 'Number of Words'
-                title = f'{title_prefix}: Word Count Distribution'
-                plot_bins = bins
-            elif analysis_type == 'char':
-                counts = self.df[col].str.len()
-                xlabel = 'Number of Characters'
-                title = f'{title_prefix}: Character Count Distribution'
-                plot_bins = bins
-            else:
-                raise ValueError("analysis_type must be 'sentence', 'word', or 'char'")
+        if analysis_type == 'sentence':
+            counts = self.df[column].astype(str).str.count(r'[.!?]') + 1
+            xlabel = 'Number of Sentences'
+            title = f"{column}: Sentence Count Distribution"
+            plot_bins = range(1, int(counts.max()) + 2)
+        elif analysis_type == 'word':
+            counts = self.df[column].astype(str).str.split().str.len()
+            xlabel = 'Number of Words'
+            title = f"{column}: Word Count Distribution"
+            plot_bins = bins
+        elif analysis_type == 'char':
+            counts = self.df[column].astype(str).str.len()
+            xlabel = 'Number of Characters'
+            title = f"{column}: Character Count Distribution"
+            plot_bins = bins
+        else:
+            raise ValueError("analysis_type must be 'sentence', 'word', or 'char'")
 
-            # Calculate 2.5th and 97.5th percentiles for central 95%
-            lower, upper = np.percentile(counts.dropna(), [2.5, 97.5])
+        # Calculate 2.5th and 97.5th percentiles for central 95%
+        lower, upper = np.percentile(counts.dropna(), [2.5, 97.5])
 
-            axes[i].hist(counts, bins=plot_bins, color='skyblue', edgecolor='black')
-            axes[i].axvspan(lower, upper, color='orange', alpha=0.3, label='Central 95%')
-            axes[i].set_title(title)
-            axes[i].set_xlabel(xlabel)
-            axes[i].set_ylabel('Number of Work Orders')
-            axes[i].legend()
-
+        plt.figure(figsize=(7, 5))
+        plt.hist(counts, bins=plot_bins, color='skyblue', edgecolor='black')
+        plt.axvspan(lower, upper, color='orange', alpha=0.3, label='Central 95%')
+        plt.title(title)
+        plt.xlabel(xlabel)
+        plt.ylabel('Number of Work Orders')
+        plt.legend()
         plt.tight_layout()
         plt.show()
 
@@ -375,49 +534,19 @@ class TextFailureModeAnalyzer:
         top_n: int = 10
     ) -> Dict[str, List[Tuple[str, float]]]:
         """
-        Extracts TF-IDF terms by class from the DataFrame.
-
-        Args:
-            remove_outliers (bool, optional): Whether to remove outliers based on word count. Defaults to False.
-            outlier_percentile (float, optional): The percentile to use for identifying outliers. Defaults to 95.
-            concat_parts (bool, optional): Whether to concatenate description and part names. Defaults to False.
-            max_features (int, optional): The maximum number of features to consider for TF-IDF. Defaults to 1000.
-            top_n (int, optional): The number of top terms to return for each class. Defaults to 10.
-
-        Returns:
-            Dict[str, List[Tuple[str, float]]]: A dictionary mapping class labels to their top TF-IDF terms.
+        Extract top TF-IDF terms by class label.
+        Returns a dict mapping class label to list of (term, score).
         """
-        # Make a copy of the DataFrame to avoid modifying the original
-        df = self.df.copy()
-        # Compute word count for 'part_names' column (assumes space-separated string or list)
-        df['spare_parts_word_count'] = df['part_names'].fillna('').apply(lambda x: len(x.split()))
-        # Optionally remove outliers based on word count percentile
-        if remove_outliers:
-            threshold = df['spare_parts_word_count'].quantile(outlier_percentile / 100)
-            df = df[df['spare_parts_word_count'] <= threshold]
-        # Drop rows with missing descriptions
-        df = df[df['description'].notnull()]
-        # Fill missing part_names with empty string
-        df['part_names'] = df['part_names'].fillna('')
-        # Concatenate description and part_names if requested
-        if concat_parts:
-            df['input_text'] = df.apply(
-            lambda row: f"desc: {row['description']} parts: {row['part_names']}", axis=1)
-        else:
-            df['input_text'] = df['description']
-        # Prepare the text corpus and labels for vectorization
-        corpus = df['input_text'].tolist()
-        labels = df[self.label_col].tolist()
-        # Fit a TF-IDF vectorizer on the corpus
-        vectorizer = TfidfVectorizer(max_features=max_features, stop_words='english', sublinear_tf=True)
-        X = vectorizer.fit_transform(corpus)
+        # Prepare text and labels
+        text = self.prepare_text(concat_parts=concat_parts, remove_outliers=remove_outliers, outlier_percentile=outlier_percentile)
+        labels = self.df.loc[text.index, self.label_col].tolist()
+        X, vectorizer = self.vectorize_text(text, max_features=max_features, stop_words='english', sublinear_tf=True)
         feature_names = np.array(vectorizer.get_feature_names_out())
         # Group row indices by class label
         class_indices = defaultdict(list)
         for idx, label in enumerate(labels):
             class_indices[label].append(idx)
         results = {}
-        # For each class, compute the mean TF-IDF vector and extract top terms
         for label, indices in class_indices.items():
             class_matrix = X[indices].mean(axis=0).A1
             top_indices = class_matrix.argsort()[::-1][:top_n]
@@ -531,7 +660,6 @@ class TextFailureModeAnalyzer:
     def analyze_mutual_information_terms(
         self,
         failure_mode: str,
-        text_columns: Optional[List[str]] = None,
         concat_parts: bool = False,
         remove_outliers: bool = False,
         top_k: int = 20,
@@ -540,67 +668,26 @@ class TextFailureModeAnalyzer:
     ) -> pd.DataFrame:
         """
         Analyze mutual information terms for a specific failure mode.
-
-        Args:
-            failure_mode (str): The failure mode to analyze.
-            text_columns (Optional[List[str]], optional): The text columns to use. Defaults to None.
-            concat_parts (bool, optional): Whether to concatenate parts. Defaults to False.
-            remove_outliers (bool, optional): Whether to remove outliers. Defaults to False.
-            top_k (int, optional): The number of top terms to return. Defaults to 20.
-            title (Optional[str], optional): The title for the plot. Defaults to None.
-            save_dir (str, optional): The directory to save the plot. Defaults to "img".
-
-        Returns:
-            pd.DataFrame: A DataFrame containing the top mutual information terms.
+        Returns a DataFrame of top terms and their MI scores.
         """
-        # Use provided text columns or default to self.text_columns
-        if text_columns is None:
-            text_columns = list(self.text_columns)
-        # If not concatenating parts, only use the first text column
-        cols = text_columns[:1] if not concat_parts else text_columns
-        df = self.df.copy()
-        # Optionally remove outliers based on text length percentiles
-        if remove_outliers:
-            # Combine text columns into a single string for length calculation
-            combined_text = df[text_columns].apply(lambda row: ' '.join(
-            [str(item) for item in row if isinstance(item, str) or isinstance(item, list)]
-            ), axis=1)
-            lengths = combined_text.str.len()
-            lower, upper = np.percentile(lengths, [2.5, 97.5])
-            df = df[(lengths >= lower) & (lengths <= upper)]
-        # Prepare the text column: concatenate parts or use only one column
-        if concat_parts:
-            df["text"] = df[text_columns].apply(lambda row: ' '.join(
-            [' '.join(item) if isinstance(item, list) else str(item) for item in row]
-            ), axis=1)
-        else:
-            col = text_columns[0]
-            df["text"] = df[col].apply(lambda x: ' '.join(x) if isinstance(x, list) else str(x))
-        # Create a binary target: 1 if row matches the failure_mode, else 0
-        df["target"] = (df[self.label_col] == failure_mode).astype(int)
-        # Vectorize the text using binary (presence/absence) count vectorizer
-        vectorizer = CountVectorizer(binary=True)
-        X = vectorizer.fit_transform(df["text"])
-        y = df["target"]
-        # Compute mutual information between each term and the target
+        # Prepare text and binary target
+        text = self.prepare_text(concat_parts=concat_parts, remove_outliers=remove_outliers)
+        y = (self.df.loc[text.index, self.label_col] == failure_mode).astype(int)
+        X, vectorizer = self.get_vectorized_text_and_terms(concat_parts=concat_parts, binary=True)
+        X = X[text.index, :]
         mi = mutual_info_classif(X, y, discrete_features=True, random_state=42)
         terms = np.array(vectorizer.get_feature_names_out())
-        # Build a DataFrame of terms and their mutual information scores, sorted
         mi_df = pd.DataFrame({"term": terms, "mutual_info": mi}).sort_values(by="mutual_info", ascending=False).head(top_k)
-        # Ensure the save directory exists
         os.makedirs(save_dir, exist_ok=True)
-        # Plot the top-k mutual information terms as a horizontal bar chart
         plt.figure(figsize=(10, 6))
         plt.barh(mi_df["term"][::-1], mi_df["mutual_info"][::-1])
         plt.xlabel("Mutual Information")
         plt.ylabel("Term")
         plt.title(title or f"Top {top_k} informative terms for failure mode '{failure_mode}'")
         plt.tight_layout()
-        # Save the plot to file
         fname = os.path.join(save_dir, f"mutual_info_{failure_mode.replace(' ', '_').replace('/', '_')}.png")
         plt.savefig(fname)
         plt.close()
-        # Return the DataFrame of top terms and their MI scores
         return mi_df.reset_index(drop=True)
 
     @staticmethod

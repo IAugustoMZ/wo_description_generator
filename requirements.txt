@@ -16,3 +16,6 @@ jupyter
 networkx
 fuzzywuzzy
 python-Levenshtein
+matplotlib-venn
+mlflow
+optuna

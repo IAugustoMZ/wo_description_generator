@@ -3,3 +3,9 @@
 
 # docker-compose has credentials
 docker-compose.yml
+
+# dont upload data
+analysis/data
+
+# ignore mlruns
+mlruns/
